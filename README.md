@@ -142,7 +142,3 @@ Reduce s'exécute dans le Master (après le combineur, il ne reçoit que quelque
 (le mode parallèle y est plus lent, ce que les expériences mesurent) ; le speedup est borné par le nombre de cœurs.
 Le Master adaptatif (V3) n'est pas implémenté : il ne doit venir qu'après des résultats fiables.
 
-## Rappel
-
-Déclarer l'assistance par IA conformément aux consignes de l'enseignant. Chaque membre doit pouvoir
-expliquer et modifier le code présenté.
