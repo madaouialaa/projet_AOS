@@ -1,0 +1,137 @@
+% Rapport AOS — Mini-framework MapReduce local pour l'analyse de journaux de sécurité.
+% Compilation :  cd report && pdflatex main && bibtex main && pdflatex main && pdflatex main
+% Les figures et le tableau sont produits par  python3 experiments/plots.py
+% Les passages marqués \TODO{...} sont à rédiger ou à valider (voir la répartition du document d'organisation).
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[french]{babel}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{graphicx,booktabs,float,amsmath,listings,xcolor}
+\usepackage[hidelinks]{hyperref}
+
+\newcommand{\TODO}[1]{\textcolor{red}{[À compléter : #1]}}
+\lstset{basicstyle=\ttfamily\small,breaklines=true,frame=single,columns=fullflexible}
+\newcommand{\figureifexists}[3]{\IfFileExists{figures/#1}{\begin{figure}[H]\centering\includegraphics[width=#3\textwidth]{figures/#1}\caption{#2}\end{figure}}{\TODO{figure \texttt{\detokenize{#1}} : lancer \texttt{experiments/plots.py}}}}
+
+\title{Mini-framework MapReduce local\\pour l'analyse de journaux de sécurité}
+\author{Imane \and Alaa\\Module \emph{Advanced Operating Systems} (AOS)}
+\date{\today}
+
+\begin{document}
+\maketitle
+\tableofcontents
+\newpage
+
+\section{Introduction et contexte}
+Les journaux d'authentification d'un système enregistrent chaque tentative de connexion. Compter les tentatives échouées par adresse IP est un indicateur simple pour attirer l'attention d'un analyste sur des sources inhabituelles. Ce travail construit, en Python, un \emph{mini-framework MapReduce local} qui répartit ce comptage entre plusieurs processus d'une même machine, puis l'applique à des journaux de sécurité synthétiques.
+
+Le projet n'a pas pour but de réaliser un SIEM complet : il vise un outil local, avec une architecture concurrente que l'on peut expliquer, tester et mesurer, dans le cadre du module AOS (processus, communication interprocessus, synchronisation, gestion des pannes).
+
+\section{Problème et objectifs}
+\textbf{Problème.} Comment traiter un fichier de journaux de taille arbitraire en répartissant le travail entre des processus, tout en garantissant un résultat identique à une exécution séquentielle, y compris en présence de pannes ?
+
+\textbf{Objectifs.} (1) un moteur MapReduce avec phases Map, Shuffle et Reduce distinctes ; (2) une exécution séquentielle de référence ; (3) une gestion définie des erreurs (entrées invalides, worker défaillant, délai dépassé, interruption) ; (4) une application de cybersécurité et une interface web locale ; (5) une évaluation expérimentale (speedup, efficacité). \TODO{validation d'Imane sur la formulation du problème}
+
+\section{Théorie MapReduce}
+Le modèle MapReduce~\cite{dean2004mapreduce} exprime un traitement en trois phases.
+\begin{itemize}
+  \item \textbf{Map} transforme chaque enregistrement en paire clé-valeur, indépendamment des autres : la phase est donc parallélisable. Ici, une ligne \texttt{FAILED 192.168.1.10} produit \texttt{("192.168.1.10", 1)}, et une ligne \texttt{SUCCESS} ne produit rien.
+  \item \textbf{Shuffle} regroupe les valeurs par clé : \texttt{A -> [1, 1, 1]}.
+  \item \textbf{Reduce} calcule le résultat par clé (ici la somme) : \texttt{A -> 3}.
+\end{itemize}
+Sur l'exemple \texttt{A B A C B A}, on obtient \texttt{A:3, B:2, C:1}. Avec \texttt{sample\_auth.log}, le résultat attendu est \texttt{192.168.1.10 : 3} et \texttt{192.168.1.20 : 2}, l'adresse \texttt{192.168.1.30} n'étant pas comptée (authentification réussie).
+
+\section{Architecture du framework}
+Le \emph{Master} découpe les enregistrements en tâches (\texttt{partitioner.py}), les distribue à $N$ processus \emph{workers} (\texttt{master.py}, \texttt{worker.py}), collecte les résultats Map, puis exécute Shuffle (\texttt{shuffle.py}) et Reduce (\texttt{reducer.py}). L'unique point d'entrée est \texttt{api.run\_analysis}, utilisé par \texttt{main.py}, l'interface web et les benchmarks : aucune logique n'est dupliquée.
+
+\begin{lstlisting}
+Interface web / main.py / benchmarks
+              |
+        api.run_analysis
+              |
+           MASTER  (partitionnement, ordonnancement, supervision)
+      /       |       \
+ Worker 1  Worker 2  Worker N      (processus, files de messages)
+      \       |       /
+      Resultats Map -> SHUFFLE -> REDUCE -> resultats
+\end{lstlisting}
+
+\textbf{Choix de conception.}
+\begin{itemize}
+  \item Le nombre de tâches vaut deux fois le nombre de workers : un worker libre prend la tâche suivante (ordonnancement dynamique), ce qui équilibre la charge et rend une reprise peu coûteuse.
+  \item Le partitionneur produit des blocs contigus dont les tailles diffèrent d'au plus un enregistrement, sans perte ni doublon.
+  \item Chaque worker additionne ses paires par clé avant de les renvoyer (combineur local) : il transmet une paire par adresse IP au lieu d'une paire par échec, ce qui réduit le volume sérialisé entre processus sans changer le résultat, car la somme est associative.
+  \item Shuffle redistribue les clés en groupes Reduce avec \texttt{crc32}, stable d'une exécution à l'autre (la fonction \texttt{hash} de Python ne l'est pas).
+  \item Les phases \emph{map}, \emph{shuffle} et \emph{reduce} sont chronométrées séparément avec \texttt{time.perf\_counter}. Le temps de la phase Map inclut la création des processus et les éventuelles reprises. Le temps total inclut aussi la lecture du fichier, dans les deux modes.
+\end{itemize}
+
+\section{Processus ou threads ?}
+En CPython, le verrou global de l'interpréteur (GIL) empêche deux threads d'exécuter du code Python simultanément : un traitement de texte limité par le processeur ne s'accélère donc pas avec des threads. Les processus, eux, s'exécutent sur des cœurs distincts avec des espaces mémoire séparés. Ils permettent en outre d'étudier le cycle de vie des processus, les PID, la communication interprocessus et la gestion des défaillances~\cite{pythonmultiprocessing,tanenbaum2014modern}. Le prix à payer est le coût de création des processus et de sérialisation des données échangées, que les expériences quantifient.
+
+\section{Communication et synchronisation}
+Chaque worker dispose de \emph{deux} files \texttt{multiprocessing.Queue} : tâches en entrée, messages en sortie (\texttt{ready}, \texttt{started}, \texttt{done}, \texttt{error}). Les workers ne modifient jamais de structure globale partagée, ce qui évite les écritures concurrentes. L'usage de files \emph{par worker} (plutôt qu'une file de résultats commune) isole les pannes : si un worker est tué en pleine écriture, seules ses files sont abandonnées, et les autres workers ne sont pas bloqués par un verrou resté pris.
+
+\textbf{Contrainte de précédence.} \texttt{Master.run()} ne rend la main que lorsque toutes les tâches Map sont validées ou définitivement abandonnées ; Shuffle et Reduce ne démarrent qu'ensuite. Si une tâche est abandonnée, aucun résultat partiel n'est présenté comme final (statut \texttt{error}).
+
+\textbf{Validation unique.} Chaque message porte l'identifiant de tâche et le numéro de tentative. Le Master n'accepte que le message de la tentative en cours ; tout message périmé est ignoré, ce qui garantit qu'une tâche réussie n'est jamais comptée deux fois, même en cas de reprise.
+
+\section{Gestion des erreurs}
+\begin{table}[H]\centering\small
+\begin{tabular}{p{4cm}p{9.5cm}}
+\toprule
+Situation & Traitement \\ \midrule
+Entrée invalide (fichier absent, vide, illisible, argument incorrect, panne simulée incohérente) & \texttt{status = "error"}, message explicite, jamais de trace brute \\
+Exception dans un worker & message \texttt{error}, tâche remise en file \\
+Processus worker mort & détecté par le Master (\texttt{is\_alive}), worker remplacé, tâche remise en file \\
+Délai dépassé & délai compté dès qu'un worker prêt a reçu la tâche ; le worker bloqué est terminé et remplacé, l'événement est enregistré, tâche remise en file (30 s par défaut dans l'interface web) \\
+Reprises épuisées & tâche abandonnée, erreur \texttt{max\_retries\_exceeded}, résultat final refusé \\
+Ctrl+C & arrêt propre : demande d'arrêt aux workers, attente, terminaison forcée des récalcitrants, libération des files \\
+\bottomrule
+\end{tabular}
+\caption{Politique de gestion des erreurs (reprises limitées par \texttt{max\_retries}, 2 par défaut).}
+\end{table}
+Tous les événements (création et arrêt des workers, début et fin des tâches, erreurs, délais, reprises, codes de retour) sont journalisés avec la date, le niveau, le PID et l'identifiant de tâche (\texttt{logging\_config.py}). Aucune exception n'est ignorée en silence.
+
+\section{Stratégie de validation}
+Les tests (\texttt{pytest}) couvrent : le mapper (ligne valide, vide, bruitée, IPv6), le reducer (plusieurs listes, cas vide), Shuffle (regroupement entre workers, cas vide, déterminisme), le partitionneur (aucune perte ni doublon, charge équilibrée) ; l'intégration (résultat identique pour 1, 2, 3, 4 et 8 workers, égalité parallèle/séquentiel sur un fichier plus gros, fichier absent ou vide) ; et les pannes simulées (worker en erreur, worker tué, tâche bloquée, reprises épuisées, absence de processus résiduel) ; le combineur local ; la validation des pannes simulées (panne \texttt{hang} sans délai, tâche inexistante) ; la ligne de commande et le service web (seuil d'alerte, liste blanche des fichiers, traduction des erreurs). Les pannes sont injectées par le paramètre facultatif \texttt{fault\_plan} de \texttt{run\_analysis}, par exemple depuis la ligne de commande : \texttt{python3 main.py --input examples/sample\_auth.log --workers 2 --inject-fault 0:crash:1}. \TODO{Imane : valider et compléter la stratégie}
+
+\section{Protocole expérimental}
+Le temps est mesuré avec une horloge monotone ; les résultats bruts sont conservés en CSV (\texttt{experiments/results/benchmark\_results.csv}) ; chaque configuration est répétée et l'on retient la médiane ; les graphiques ne sont produits qu'à partir de mesures réelles. Les journaux sont synthétiques et reproductibles (graine fixe). Chaque exécution parallèle est comparée à la référence séquentielle (champ \texttt{correct}).
+\[ S(N)=\frac{T_{\text{séq}}}{T_{\text{par}}(N)},\qquad E(N)=\frac{S(N)}{N}. \]
+La loi d'Amdahl~\cite{amdahl1967validity} borne l'accélération : si une fraction $f$ du traitement est séquentielle, $S(N)\le 1/\bigl(f+(1-f)/N\bigr)$. Les écarts avec les mesures s'expliquent par la création des processus, l'ordonnancement, les entrées-sorties, la communication et la synchronisation. \TODO{machine utilisée : processeur, nombre de c\oe urs, mémoire, système, version de Python}
+
+\section{Résultats et graphiques}
+\IfFileExists{figures/summary_table.tex}{\begin{table}[H]\centering\small\input{figures/summary_table.tex}\caption{Temps médians, speedup et efficacité.}\end{table}}{\TODO{tableau : lancer \texttt{experiments/run\_benchmarks.py} puis \texttt{experiments/plots.py}}}
+\figureifexists{time_vs_workers.png}{Temps d'exécution selon le nombre de workers.}{0.75}
+\figureifexists{speedup.png}{Speedup par rapport à l'exécution séquentielle.}{0.75}
+\figureifexists{efficiency.png}{Efficacité parallèle.}{0.75}
+\figureifexists{phases.png}{Répartition du temps entre Map, Shuffle et Reduce.}{0.75}
+\TODO{interprétation des résultats, validée par Imane : à partir de quelle taille le parallèle devient-il plus rapide ? quelle phase domine ? comparer à la loi d'Amdahl}
+
+\section{Discussion, limites et améliorations}
+\textbf{Limites.} Le traitement est local ; les données intermédiaires transitent par sérialisation entre processus ; Reduce s'exécute dans le Master ; les lignes du fichier sont envoyées aux workers par sérialisation ; les journaux sont synthétiques ; le nombre de c\oe urs de la machine borne l'accélération.
+
+\textbf{Améliorations possibles.} Lecture du fichier par les workers eux-mêmes (par plages d'octets) pour éviter d'envoyer les lignes ; tâches Reduce parallèles ; Master adaptatif choisissant séquentiel ou parallèle à partir de seuils \emph{déduits des mesures} (étape V3, uniquement après des résultats fiables). \TODO{discussion commune reliant les résultats aux choix d'architecture}
+
+\section{Conclusion}
+Le framework réalise Map, Shuffle et Reduce de façon distincte, avec une exécution séquentielle de référence, un mode parallèle à nombre de workers configurable et une gestion définie des pannes. Il alimente une interface web locale et une campagne d'expériences à partir d'un moteur unique. \TODO{conclusion finale après les résultats}
+
+\section*{Déclaration d'usage de l'intelligence artificielle}
+\TODO{déclarer précisément l'assistance par IA utilisée, conformément aux consignes de l'enseignant ; chaque membre doit pouvoir expliquer et modifier le code présenté}
+
+\appendix
+\section{Commandes d'exécution}
+\begin{lstlisting}
+pip install -r requirements.txt
+python3 main.py --input examples/sample_auth.log --mode parallel --workers 2
+python3 main.py --input examples/sample_records.txt --workload generic
+python3 -m pytest
+python3 experiments/run_benchmarks.py && python3 experiments/plots.py
+python3 -m webapp.app          # puis http://127.0.0.1:5000
+\end{lstlisting}
+
+\bibliographystyle{plain}
+\bibliography{references}
+\end{document}

@@ -1,0 +1,117 @@
+% Présentation Beamer — compilation : pdflatex slides (deux fois)
+\documentclass[aspectratio=169,11pt]{beamer}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[french]{babel}
+\usepackage{graphicx,booktabs}
+\usetheme{Madrid}
+\usepackage{xcolor}
+\newcommand{\TODO}[1]{\textcolor{red}{[À compléter : #1]}}
+\newcommand{\fig}[2]{\IfFileExists{../report/figures/#1}{\includegraphics[width=#2\textwidth]{../report/figures/#1}}{\TODO{figure \texttt{\detokenize{#1}}}}}
+
+\title{Mini-framework MapReduce local}
+\subtitle{Analyse de journaux de sécurité --- module AOS}
+\author{Imane \& Alaa}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{frame}{Objectif}
+  \begin{itemize}
+    \item Framework MapReduce local en Python, avec plusieurs processus
+    \item Cas d'usage : tentatives de connexion échouées par adresse IP
+    \item Un seul moteur, utilisé par la ligne de commande, l'interface web et les benchmarks
+  \end{itemize}
+\end{frame}
+
+\begin{frame}[fragile]{Principe MapReduce}
+  \begin{columns}[T]
+    \column{.5\textwidth}
+    \begin{itemize}
+      \item \textbf{Map} : ligne $\to$ (IP, 1)
+      \item \textbf{Shuffle} : regroupement par IP
+      \item \textbf{Reduce} : somme par IP
+    \end{itemize}
+    \column{.5\textwidth}
+\begin{verbatim}
+FAILED 192.168.1.10
+SUCCESS 192.168.1.30
+FAILED 192.168.1.10
+   -> 192.168.1.10 : 2
+\end{verbatim}
+  \end{columns}
+\end{frame}
+
+\begin{frame}{Architecture}
+  \begin{itemize}
+    \item Master : partitionnement, ordonnancement, supervision
+    \item Workers : processus, deux files par worker (tâches, messages)
+    \item Précédence : Shuffle/Reduce seulement après la phase Map
+    \item Tâches = 2 $\times$ workers : équilibrage et reprises peu coûteuses
+    \item Combineur local : chaque worker renvoie une paire par IP, pas une par échec
+  \end{itemize}
+\end{frame}
+
+\begin{frame}{Pourquoi des processus ?}
+  \begin{itemize}
+    \item GIL : les threads n'accélèrent pas un calcul Python
+    \item Processus : vrais cœurs, PID, communication interprocessus, pannes
+    \item Coût : création des processus et sérialisation, mesuré dans les expériences
+  \end{itemize}
+\end{frame}
+
+\begin{frame}{Fiabilité}
+  \begin{tabular}{@{}ll@{}}
+    \toprule Situation & Traitement \\ \midrule
+    Exception ou worker mort & tâche remise en file (2 reprises max.) \\
+    Délai dépassé & worker terminé et remplacé, reprise \\
+    Reprises épuisées & erreur explicite, pas de résultat partiel \\
+    Ctrl+C & arrêt propre des processus et des files \\ \bottomrule
+  \end{tabular}
+  \medskip
+
+  Une tâche n'est validée qu'une fois : pas de double comptage.
+\end{frame}
+
+\begin{frame}{Interface web}
+  \begin{itemize}
+    \item Flask local, aucune logique MapReduce dans le frontend
+    \item Seuil d'alerte appliqué par \texttt{analysis\_service.py}
+    \item Formulation prudente : « À vérifier : dépasse le seuil de X échecs »
+    \item Comparaison des exécutions : speedup et efficacité
+  \end{itemize}
+  \TODO{capture d'écran de l'interface}
+\end{frame}
+
+\begin{frame}{Résultats : temps et speedup}
+  \centering
+  \fig{time_vs_workers.png}{.45}\fig{speedup.png}{.45}
+
+  \TODO{interprétation validée par Imane}
+\end{frame}
+
+\begin{frame}{Résultats : efficacité et phases}
+  \centering
+  \fig{efficiency.png}{.45}\fig{phases.png}{.45}
+\end{frame}
+
+\begin{frame}{Démonstration}
+  \begin{enumerate}
+    \item Exécution normale
+    \item Plusieurs activités concurrentes
+    \item Échec contrôlé et sa gestion (\texttt{--inject-fault 0:crash:1}, puis \texttt{0:hang:1 --timeout 1})
+    \item Terminaison propre
+    \item Comparaison séquentiel / parallèle
+  \end{enumerate}
+\end{frame}
+
+\begin{frame}{Conclusion}
+  \begin{itemize}
+    \item Map, Shuffle, Reduce distincts, testés, mesurés
+    \item Limites : exécution locale, lignes sérialisées vers les workers, Reduce dans le Master
+    \item Suite possible : Master adaptatif, fondé sur les mesures
+  \end{itemize}
+\end{frame}
+\end{document}

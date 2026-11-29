@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>SecMapReduce — Analyse de journaux d'authentification</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+</head>
+<body>
+<a class="skip-link" href="#main">Aller au contenu</a>
+
+<div class="app">
+    <!-- ============ Barre latérale ============ -->
+    <aside class="sidebar" aria-label="Paramètres">
+        <div class="side-brand">
+            <svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true">
+                <path d="M12 2.5 4.5 5.5v5.8c0 4.6 3.1 8.4 7.5 10.2 4.4-1.8 7.5-5.6 7.5-10.2V5.5L12 2.5Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
+                <path d="m8.8 12.2 2.2 2.2 4.2-4.6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <div><strong>SecMapReduce</strong><span>Analyse de journaux</span></div>
+        </div>
+
+        <nav id="side-nav" class="side-nav hidden" aria-label="Sections">
+            <a href="#kpis">Synthèse</a>
+            <a href="#chart">Échecs par IP</a>
+            <a href="#phases">Phases</a>
+            <a href="#history">Comparaison</a>
+            <a href="#details">Détail</a>
+            <a href="#journal">Journal</a>
+        </nav>
+
+        <form id="analysis-form" class="side-form" novalidate>
+            <div class="groups">
+                <fieldset class="group">
+                    <legend>Source</legend>
+                    <label for="filename" class="sr-only">Fichier de journaux</label>
+                    <select id="filename" name="filename" {% if not logs %}disabled{% endif %}>
+                        {% for log in logs %}
+                        <option value="{{ log }}">{{ log }}</option>
+                        {% else %}
+                        <option value="">Aucun fichier dans « {{ log_dir }} »</option>
+                        {% endfor %}
+                    </select>
+                </fieldset>
+
+                <fieldset class="group">
+                    <legend>Exécution</legend>
+                    <div class="segmented" role="radiogroup" aria-label="Mode d'exécution">
+                        <label><input type="radio" name="mode" value="parallel" checked><span>Parallèle</span></label>
+                        <label><input type="radio" name="mode" value="sequential"><span>Séquentiel</span></label>
+                    </div>
+                    <div id="workers-field" class="field">
+                        <div class="field-row">
+                            <label for="workers">Workers</label>
+                            <output id="workers-val" for="workers">4</output>
+                        </div>
+                        <input type="range" id="workers" name="workers" min="1" max="8" value="4">
+                        <div class="scale" aria-hidden="true"><span>1</span><span>8</span></div>
+                    </div>
+                </fieldset>
+
+                <fieldset class="group">
+                    <legend>Détection</legend>
+                    <label for="threshold" class="field-label">Seuil d'alerte</label>
+                    <div class="input-suffix">
+                        <input type="number" id="threshold" name="threshold" min="1" max="1000" value="3" inputmode="numeric">
+                        <span>échecs</span>
+                    </div>
+                </fieldset>
+            </div>
+
+            <div class="side-footer">
+                <button type="submit" id="run-btn" class="btn-run" {% if not logs %}disabled{% endif %}>Lancer l'analyse</button>
+            </div>
+        </form>
+    </aside>
+
+    <!-- ============ Zone principale ============ -->
+    <main id="main" class="main" tabindex="-1">
+        <header class="main-head">
+            <h1>Tableau de bord</h1>
+            <div id="engine-status" class="status-pill" data-state="idle" role="status" aria-live="polite">
+                <span class="status-dot" aria-hidden="true"></span>
+                <span id="engine-status-text">{{ source_type }}</span>
+            </div>
+        </header>
+
+        <div id="error-banner" class="error-banner hidden" role="alert" tabindex="-1">
+            <strong id="error-message"></strong>
+            <span id="error-advice"></span>
+        </div>
+
+        {% if not engine_connected %}
+        <div class="notice">Moteur non connecté : les résultats affichés sont des données de démonstration.</div>
+        {% endif %}
+
+        <section id="empty-state" class="card empty">
+            <p>Aucune analyse. Définissez les paramètres puis lancez l'exécution.</p>
+        </section>
+
+        <div id="results-section" class="hidden">
+            <section id="kpis" class="kpis" aria-label="Synthèse">
+                <div class="card kpi">
+                    <span class="kpi-label">Échecs d'authentification</span>
+                    <strong class="kpi-value" id="kpi-failed">0</strong>
+                    <span class="kpi-sub" id="kpi-failed-sub"></span>
+                </div>
+                <div class="card kpi">
+                    <span class="kpi-label">Adresses IP</span>
+                    <strong class="kpi-value" id="kpi-ips">0</strong>
+                    <span class="kpi-sub" id="kpi-ips-sub"></span>
+                </div>
+                <div class="card kpi">
+                    <span class="kpi-label">Temps total</span>
+                    <strong class="kpi-value" id="kpi-time">0 s</strong>
+                    <span class="kpi-sub" id="kpi-time-sub"></span>
+                </div>
+                <div class="card kpi">
+                    <span class="kpi-label">Workers</span>
+                    <strong class="kpi-value" id="kpi-workers">0</strong>
+                    <span class="kpi-sub" id="kpi-mode"></span>
+                </div>
+            </section>
+
+            <div class="grid-2">
+                <section id="chart" class="card" aria-labelledby="chart-title">
+                    <h2 id="chart-title">Échecs par adresse IP</h2>
+                    <div id="chart-body" class="chart" role="list"></div>
+                </section>
+
+                <section id="phases" class="card" aria-labelledby="phases-title">
+                    <h2 id="phases-title">Répartition par phase</h2>
+                    <div class="phase-bar" aria-hidden="true">
+                        <div id="bar-map" class="seg c-map"></div>
+                        <div id="bar-shuffle" class="seg c-shuffle"></div>
+                        <div id="bar-reduce" class="seg c-reduce"></div>
+                    </div>
+                    <dl class="phase-list">
+                        <div><dt><i class="dot c-map"></i>Map</dt><dd id="time-map"></dd></div>
+                        <div><dt><i class="dot c-shuffle"></i>Shuffle</dt><dd id="time-shuffle"></dd></div>
+                        <div><dt><i class="dot c-reduce"></i>Reduce</dt><dd id="time-reduce"></dd></div>
+                    </dl>
+                    <dl class="stats">
+                        <div><dt>Tâches</dt><dd id="stat-tasks">0</dd></div>
+                        <div><dt>Reprises</dt><dd id="stat-retries">0</dd></div>
+                        <div><dt>Tâches échouées</dt><dd id="stat-failed">0</dd></div>
+                    </dl>
+                </section>
+            </div>
+
+            <section id="history" class="card" aria-labelledby="history-title">
+                <div class="card-head">
+                    <h2 id="history-title">Comparaison des exécutions</h2>
+                    <button type="button" id="history-clear" class="btn-secondary">Effacer</button>
+                </div>
+                <div class="table-wrap">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th scope="col">Fichier</th>
+                                <th scope="col">Mode</th>
+                                <th scope="col" class="num">Workers</th>
+                                <th scope="col" class="num">Temps</th>
+                                <th scope="col" class="num">Speedup S(N)</th>
+                                <th scope="col" class="num">Efficacité E(N)</th>
+                            </tr>
+                        </thead>
+                        <tbody id="history-tbody"></tbody>
+                    </table>
+                </div>
+            </section>
+
+            <section id="details" class="card table-card" aria-labelledby="details-title">
+                <div class="card-head">
+                    <h2 id="details-title">Détail par adresse IP</h2>
+                    <div class="toolbar">
+                        <input type="search" id="ip-search" placeholder="Filtrer par IP" aria-label="Filtrer par adresse IP" autocomplete="off">
+                        <label class="check"><input type="checkbox" id="only-alerts"><span>À vérifier uniquement</span></label>
+                        <button type="button" id="export-btn" class="btn-secondary">Exporter en CSV</button>
+                    </div>
+                </div>
+                <div class="table-wrap tall">
+                    <table id="results-table">
+                        <thead>
+                            <tr>
+                                <th scope="col" aria-sort="none"><button type="button" class="sort" data-key="ip">Adresse IP</button></th>
+                                <th scope="col" aria-sort="descending" class="num"><button type="button" class="sort" data-key="count">Échecs</button></th>
+                                <th scope="col" aria-sort="none"><button type="button" class="sort" data-key="level">Statut</button></th>
+                                <th scope="col">Part du total</th>
+                            </tr>
+                        </thead>
+                        <tbody id="results-tbody"></tbody>
+                    </table>
+                </div>
+                <p id="table-count" class="table-foot"></p>
+            </section>
+
+            <section id="journal" class="card" aria-labelledby="journal-title">
+                <h2 id="journal-title">Journal des événements</h2>
+                <ul id="journal-list" class="journal"></ul>
+            </section>
+        </div>
+    </main>
+</div>
+
+<script src="{{ url_for('static', filename='js/app.js') }}"></script>
+</body>
+</html>

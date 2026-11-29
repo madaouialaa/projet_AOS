@@ -1,0 +1,4 @@
+# Moteur MapReduce : bibliothèque standard uniquement.
+Flask>=3.0        # interface web locale (webapp/)
+matplotlib>=3.8   # graphiques (experiments/plots.py)
+pytest>=8.0       # tests (tests/)
